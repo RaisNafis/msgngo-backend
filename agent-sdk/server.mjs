@@ -408,10 +408,26 @@ const server = http.createServer(async (req, res) => {
             sentByMsgId.set(id, fullText.length);
           }
           if (isV2Assistant && m?.info?.time?.completed) {
-            assistantFinished = true;
+            const finishReason = m?.info?.finish;
             if (m?.info?.error) {
+              assistantFinished = true;
               assistantError = m.info.error?.data?.message || m.info.error?.message || JSON.stringify(m.info.error);
+            } else if (finishReason && finishReason !== 'tool-calls' && finishReason !== 'unknown') {
+              assistantFinished = true;
             }
+          }
+        }
+      }
+
+      if (!assistantFinished) {
+        const statusRes = await fetch(`${opencodeApiBase}/session/status`, {
+          headers: opencodeAuthHeaders,
+        }).catch(() => null);
+        if (statusRes?.ok) {
+          const statusJson = await statusRes.json().catch(() => null);
+          const sessStatus = statusJson?.[sessionId];
+          if (sentByMsgId.size > 0 && (!sessStatus || sessStatus.type === 'idle')) {
+            assistantFinished = true;
           }
         }
       }
