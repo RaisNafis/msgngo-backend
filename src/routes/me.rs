@@ -1,10 +1,7 @@
 use crate::error::AppError;
 use crate::middleware::auth::AuthUser;
-use crate::realtime::{serialize_event, ProfileUpdatedData, SettingsUpdatedData};
-use crate::services::auth_service::{
-    get_me, get_user_settings, list_users, update_me, upsert_user_theme, UpdateMeInput,
-    UpdateThemeInput, UserProfile, UserSettings,
-};
+use crate::realtime::{serialize_event, ProfileUpdatedData};
+use crate::services::auth_service::{get_me, list_users, update_me, UpdateMeInput, UserProfile};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::routing::get;
@@ -14,11 +11,6 @@ use serde::Serialize;
 #[derive(Serialize)]
 struct MeResponse {
     user: UserProfile,
-}
-
-#[derive(Serialize)]
-struct SettingsResponse {
-    settings: UserSettings,
 }
 
 #[derive(Serialize)]
@@ -51,31 +43,6 @@ async fn handle_update_me(
     Ok(Json(MeResponse { user }))
 }
 
-async fn handle_get_settings(
-    auth: AuthUser,
-    State(state): State<AppState>,
-) -> Result<Json<SettingsResponse>, AppError> {
-    let settings = get_user_settings(&state, auth.guid).await?;
-    Ok(Json(SettingsResponse { settings }))
-}
-
-async fn handle_update_settings(
-    auth: AuthUser,
-    State(state): State<AppState>,
-    Json(payload): Json<UpdateThemeInput>,
-) -> Result<Json<SettingsResponse>, AppError> {
-    let settings = upsert_user_theme(&state, auth.guid, &payload.theme).await?;
-    if let Some(msg) = serialize_event(
-        "settings_updated",
-        SettingsUpdatedData {
-            theme: settings.theme.clone(),
-        },
-    ) {
-        state.realtime.send_to_user(auth.guid, msg);
-    }
-    Ok(Json(SettingsResponse { settings }))
-}
-
 async fn handle_list_users(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -87,9 +54,5 @@ async fn handle_list_users(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/me", get(handle_get_me).patch(handle_update_me))
-        .route(
-            "/me/settings",
-            get(handle_get_settings).patch(handle_update_settings),
-        )
         .route("/users", get(handle_list_users))
 }

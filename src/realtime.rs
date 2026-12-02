@@ -1,4 +1,4 @@
-use crate::services::auth_service::{get_me, get_user_settings, list_bots, BotProfile, UserProfile};
+use crate::services::auth_service::{get_me, list_bots, BotProfile, UserProfile};
 use crate::state::AppState;
 use dashmap::DashMap;
 use serde::Serialize;
@@ -90,11 +90,6 @@ pub struct ProfileUpdatedData {
     pub user: UserProfile,
 }
 
-#[derive(Serialize)]
-pub struct SettingsUpdatedData {
-    pub theme: String,
-}
-
 pub fn serialize_event<T: Serialize>(event_type: &str, data: T) -> Option<Arc<String>> {
     serde_json::to_string(&WsEventEnvelope { event_type, data })
         .ok()
@@ -102,13 +97,12 @@ pub fn serialize_event<T: Serialize>(event_type: &str, data: T) -> Option<Arc<St
 }
 
 /// Lightweight background watcher that detects DB changes (e.g. direct edits in Supabase
-/// Dashboard to `bot`, `users`, or `users_settings`) and pushes deltas over WebSocket
+/// Dashboard to `bot` or `users`) and pushes deltas over WebSocket
 /// only when a change actually occurs.
 pub fn spawn_db_change_watcher(state: AppState) {
     tokio::spawn(async move {
         let mut last_bots_json = String::new();
         let mut last_profiles: HashMap<Uuid, String> = HashMap::new();
-        let mut last_themes: HashMap<Uuid, String> = HashMap::new();
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
 
         loop {
@@ -150,24 +144,6 @@ pub fn spawn_db_change_watcher(state: AppState) {
                         }
                         last_profiles.insert(uid, serialized);
                     }
-                }
-
-                if let Ok(settings) = get_user_settings(&state, uid).await {
-                    let changed = last_themes
-                        .get(&uid)
-                        .map(|prev| prev != &settings.theme)
-                        .unwrap_or(false);
-                    if changed {
-                        if let Some(msg) = serialize_event(
-                            "settings_updated",
-                            SettingsUpdatedData {
-                                theme: settings.theme.clone(),
-                            },
-                        ) {
-                            state.realtime.send_to_user(uid, msg);
-                        }
-                    }
-                    last_themes.insert(uid, settings.theme);
                 }
             }
         }
