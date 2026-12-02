@@ -46,6 +46,12 @@ function startOpencodeProcess() {
           },
           providers: {
             '9router': {
+              name: '9Router',
+              package: 'aisdk:@ai-sdk/openai-compatible',
+              settings: {
+                baseURL: 'http://127.0.0.1:20128/v1',
+                apiKey: process.env.AI_API_KEY || 'sk-0b81f21590e09691-qlyj5k-1a3c155a',
+              },
               models: {
                 [MODEL_ID]: {
                   name: MODEL_ID,
@@ -91,7 +97,7 @@ function startOpencodeProcess() {
 
     const checkReady = () => {
       if (settled) return;
-      if (buffer.includes('server listening on') && password) {
+      if (buffer.includes('server listening on')) {
         settled = true;
         clearTimeout(timer);
         resolve({ baseUrl, password });
@@ -134,16 +140,39 @@ function startOpencodeProcess() {
   });
 }
 
+async function resolveApiBase(baseUrl, headers) {
+  const clean = baseUrl.replace(/\/$/, '');
+  try {
+    const r = await fetch(`${clean}/session`, { headers });
+    const ct = r.headers.get('content-type') || '';
+    if (r.ok && ct.includes('application/json')) return clean;
+  } catch {}
+  return clean.endsWith('/api') ? clean : `${clean}/api`;
+}
+
 async function getClient() {
   if (opencodeClient) return opencodeClient;
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
-    const { baseUrl, password } = await startOpencodeProcess();
+    let baseUrl = `http://127.0.0.1:${OPENCODE_PORT}`;
+    let password = '';
+    let alreadyUp = false;
+    try {
+      const h = await fetch(`${baseUrl}/global/health`);
+      if (h.ok) alreadyUp = true;
+    } catch {}
+
+    if (!alreadyUp) {
+      const started = await startOpencodeProcess();
+      baseUrl = started.baseUrl;
+      password = started.password;
+    }
+
     const headers = password
       ? { Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}` }
       : {};
-    const apiBase = baseUrl.endsWith('/api') ? baseUrl : `${baseUrl.replace(/\/$/, '')}/api`;
+    const apiBase = await resolveApiBase(baseUrl, headers);
     opencodeApiBase = apiBase;
     opencodeAuthHeaders = headers;
     opencodeClient = createOpencodeClient({ baseUrl: apiBase, headers });
