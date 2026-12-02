@@ -1,6 +1,6 @@
 use crate::services::auth_service::{get_me, list_bots, BotProfile, UserProfile};
 use crate::state::AppState;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +19,7 @@ struct ConnectionEntry {
 pub struct RealtimeHub {
     connections: DashMap<Uuid, Vec<ConnectionEntry>>,
     pending_deliveries: DashMap<Uuid, Vec<Arc<String>>>,
+    notified_delivery_acks: DashSet<String>,
     next_conn_id: AtomicU64,
 }
 
@@ -27,6 +28,7 @@ impl Default for RealtimeHub {
         Self {
             connections: DashMap::new(),
             pending_deliveries: DashMap::new(),
+            notified_delivery_acks: DashSet::new(),
             next_conn_id: AtomicU64::new(1),
         }
     }
@@ -95,6 +97,13 @@ impl RealtimeHub {
         self.connections
             .get(&user_id)
             .is_some_and(|list| !list.is_empty())
+    }
+
+    pub fn mark_delivery_ack_sent(&self, msg_id: &str) -> bool {
+        if self.notified_delivery_acks.len() > 5000 {
+            self.notified_delivery_acks.clear();
+        }
+        self.notified_delivery_acks.insert(msg_id.to_string())
     }
 
     pub fn broadcast_all(&self, payload: Arc<String>) {

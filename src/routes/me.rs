@@ -24,6 +24,12 @@ struct PendingNotificationsResponse {
 }
 
 #[derive(Serialize)]
+struct BackgroundDeliveredEvent {
+    to_guid: uuid::Uuid,
+    client_msg_id: Option<String>,
+}
+
+#[derive(Serialize)]
 struct MeResponse {
     user: UserProfile,
 }
@@ -115,6 +121,23 @@ async fn handle_pending_notifications(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("{from_guid}:{time}:{idx}"));
+            if !connected && state.realtime.mark_delivery_ack_sent(&id) {
+                if let Ok(sender_uuid) = uuid::Uuid::parse_str(&from_guid) {
+                    let client_msg_id = val
+                        .get("client_msg_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    if let Some(ack_evt) = serialize_event(
+                        "message_delivered",
+                        BackgroundDeliveredEvent {
+                            to_guid: auth.guid,
+                            client_msg_id,
+                        },
+                    ) {
+                        state.realtime.deliver_or_queue(sender_uuid, ack_evt);
+                    }
+                }
+            }
             items.push(PendingNotificationItem {
                 id,
                 from_guid,
