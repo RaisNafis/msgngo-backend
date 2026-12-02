@@ -1,0 +1,12 @@
+{
+  "name": "messages-opencode-agent-sdk",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "@opencode-ai/sdk": "^1.19.6"
+  }
+}

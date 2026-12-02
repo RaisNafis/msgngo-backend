@@ -1,0 +1,412 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import { createOpencodeClient } from '@opencode-ai/sdk';
+
+const AGENT_PORT = Number(process.env.AGENT_PORT || 8081);
+const OPENCODE_PORT = Number(process.env.OPENCODE_PORT || 4096);
+const PROVIDER_ID = process.env.OPENCODE_PROVIDER_ID || '9router';
+const MODEL_ID = process.env.OPENCODE_MODEL_ID || process.env.AI_MODEL || 'cx/gpt-5.6-luna';
+
+let opencodeClient = null;
+let opencodeApiBase = '';
+let opencodeAuthHeaders = {};
+let opencodeProc = null;
+let initPromise = null;
+
+function resolveOpencodeBinary() {
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || '';
+    const exePath = `${appData}\\npm\\node_modules\\@opencode\\cli\\bin\\opencode.exe`;
+    if (fs.existsSync(exePath)) {
+      return { cmd: exePath, shell: false };
+    }
+    return { cmd: 'opencode.cmd', shell: true };
+  }
+  return { cmd: 'opencode', shell: false };
+}
+
+function startOpencodeProcess() {
+  return new Promise((resolve, reject) => {
+    const { cmd, shell } = resolveOpencodeBinary();
+    const extraConfig = PROVIDER_ID === '9router'
+      ? JSON.stringify({
+          permission: {
+            '*': 'allow',
+            bash: 'allow',
+            read: 'allow',
+            edit: 'allow',
+            write: 'allow',
+            glob: 'allow',
+            grep: 'allow',
+            webfetch: 'allow',
+            websearch: 'allow',
+            external_directory: 'allow',
+            doom_loop: 'allow',
+          },
+          providers: {
+            '9router': {
+              models: {
+                [MODEL_ID]: {
+                  name: MODEL_ID,
+                  capabilities: {
+                    tools: true,
+                    input: ['text', 'image'],
+                    output: ['text'],
+                    reasoning: { supported: true },
+                  },
+                  limit: { context: 262144, output: 65536 },
+                },
+              },
+            },
+          },
+        })
+      : process.env.OPENCODE_CONFIG_CONTENT;
+
+    const proc = spawn(
+      cmd,
+      ['serve', '--hostname=127.0.0.1', `--port=${OPENCODE_PORT}`],
+      {
+        shell,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          ...(extraConfig ? { OPENCODE_CONFIG_CONTENT: extraConfig } : {}),
+        },
+      }
+    );
+    opencodeProc = proc;
+
+    let buffer = '';
+    let baseUrl = `http://127.0.0.1:${OPENCODE_PORT}`;
+    let password = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`Timeout waiting for opencode serve:\n${buffer}`));
+      }
+    }, 30000);
+
+    const checkReady = () => {
+      if (settled) return;
+      if (buffer.includes('server listening on') && password) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({ baseUrl, password });
+      }
+    };
+
+    proc.stdout.on('data', (chunk) => {
+      buffer += chunk.toString();
+      for (const rawLine of buffer.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        const urlMatch = line.match(/(?:opencode\s+)?server listening on\s+(https?:\/\/[^\s]+)/i);
+        if (urlMatch) baseUrl = urlMatch[1];
+        const pwMatch = line.match(/^server password\s+([^\s]+)/i);
+        if (pwMatch) password = pwMatch[1];
+      }
+      checkReady();
+    });
+
+    proc.stderr.on('data', (chunk) => {
+      buffer += chunk.toString();
+    });
+
+    proc.on('exit', (code) => {
+      opencodeProc = null;
+      opencodeClient = null;
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(`opencode serve exited with code ${code}: ${buffer}`));
+      }
+    });
+
+    proc.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+  });
+}
+
+async function getClient() {
+  if (opencodeClient) return opencodeClient;
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    const { baseUrl, password } = await startOpencodeProcess();
+    const headers = password
+      ? { Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}` }
+      : {};
+    const apiBase = baseUrl.endsWith('/api') ? baseUrl : `${baseUrl.replace(/\/$/, '')}/api`;
+    opencodeApiBase = apiBase;
+    opencodeAuthHeaders = headers;
+    opencodeClient = createOpencodeClient({ baseUrl: apiBase, headers });
+    console.log(`[agent-sdk] Connected to OpenCode server at ${apiBase} (${PROVIDER_ID}/${MODEL_ID})`);
+    return opencodeClient;
+  })();
+
+  try {
+    return await initPromise;
+  } finally {
+    initPromise = null;
+  }
+}
+
+process.on('exit', () => {
+  if (opencodeProc) {
+    try { opencodeProc.kill(); } catch {}
+  }
+});
+
+function buildPromptBody(messages) {
+  const historyLines = [];
+  const lastIdx = messages.length - 1;
+  for (let i = 0; i < lastIdx; i++) {
+    const m = messages[i];
+    const txt = typeof m.content === 'string'
+      ? m.content
+      : Array.isArray(m.content)
+        ? m.content.filter((p) => p?.type === 'text').map((p) => p.text).join('\n')
+        : '';
+    if (txt) {
+      historyLines.push(`${m.role === 'assistant' ? 'Assistant' : 'User'}: ${txt}`);
+    }
+  }
+
+  const lastUser = messages[lastIdx];
+  let userText = 'Hello';
+  const files = [];
+
+  if (lastUser) {
+    if (typeof lastUser.content === 'string') {
+      userText = lastUser.content;
+    } else if (Array.isArray(lastUser.content)) {
+      const textParts = [];
+      for (const item of lastUser.content) {
+        if (item?.type === 'text' && typeof item.text === 'string') {
+          textParts.push(item.text);
+        } else if (item?.type === 'image_url' && item?.image_url?.url) {
+          files.push({
+            type: 'file',
+            mime: 'image/png',
+            url: item.image_url.url,
+            filename: 'image.png',
+          });
+        }
+      }
+      if (textParts.length > 0) userText = textParts.join('\n');
+    }
+  }
+
+  const agentHint =
+    'System context: You are Rais Agent, an autonomous OpenCode AI Agent running locally on the user\'s Windows machine with full tool-calling permissions (bash, read, write, edit, glob, grep, webfetch, websearch). When asked about system specs (CPU, RAM, OS, disk), local files, commands, or internet/web info, ALWAYS use your tools directly to get real live results.\n\n';
+
+  const text = historyLines.length > 0
+    ? `${agentHint}Previous conversation:\n${historyLines.join('\n')}\n\nUser: ${userText}`
+    : `${agentHint}User: ${userText}`;
+
+  return files.length > 0 ? { text, files } : { text };
+}
+
+function sendSseDelta(res, content) {
+  if (!content) return;
+  const payload = JSON.stringify({ choices: [{ delta: { content } }] });
+  res.write(`data: ${payload}\n\n`);
+}
+
+function extractAssistantText(msg) {
+  if (!msg || !Array.isArray(msg.content)) return '';
+  return msg.content
+    .filter((p) => p?.type === 'text' && typeof p.text === 'string')
+    .map((p) => p.text)
+    .join('');
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.method === 'GET' && req.url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok', service: 'opencode-agent-sdk' }));
+    return;
+  }
+
+  if (req.method !== 'POST' || req.url !== '/chat/stream') {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Not found' }));
+    return;
+  }
+
+  let bodyRaw = '';
+  for await (const chunk of req) {
+    bodyRaw += chunk;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(bodyRaw || '{}');
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+    return;
+  }
+
+  const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+  if (messages.length === 0) {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'messages cannot be empty' }));
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+  });
+
+  let closed = false;
+  let sessionId = null;
+  const heartbeat = setInterval(() => {
+    if (!closed) {
+      try { res.write(': ping\n\n'); } catch {}
+    }
+  }, 3000);
+
+  req.on('close', () => {
+    closed = true;
+    clearInterval(heartbeat);
+    if (sessionId && opencodeClient) {
+      opencodeClient.session.abort({ path: { id: sessionId } }).catch(() => {});
+    }
+  });
+
+  try {
+    const client = await getClient();
+    const created = await client.session.create({
+      body: { title: 'Rais Agent Chat' },
+    });
+    sessionId = created?.data?.data?.id || created?.data?.id || created?.id;
+    if (!sessionId) {
+      throw new Error(`Failed to create OpenCode session: ${JSON.stringify(created?.error || created?.data || created)}`);
+    }
+
+    await fetch(`${opencodeApiBase}/session/${sessionId}/model`, {
+      method: 'POST',
+      headers: {
+        ...opencodeAuthHeaders,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: {
+          providerID: PROVIDER_ID,
+          id: MODEL_ID,
+        },
+      }),
+    });
+
+    const promptBody = buildPromptBody(messages);
+    const promptRes = await fetch(`${opencodeApiBase}/session/${sessionId}/prompt`, {
+      method: 'POST',
+      headers: {
+        ...opencodeAuthHeaders,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(promptBody),
+    });
+    if (!promptRes.ok) {
+      const errText = await promptRes.text().catch(() => '');
+      throw new Error(`OpenCode prompt failed (${promptRes.status}): ${errText}`);
+    }
+
+    const sentByMsgId = new Map();
+    const startTime = Date.now();
+    const maxWaitMs = 180000;
+
+    while (!closed && Date.now() - startTime < maxWaitMs) {
+      await new Promise((r) => setTimeout(r, 250));
+      if (closed) break;
+
+      // Auto-approve any pending tool permission requests for this session
+      const permRes = await fetch(`${opencodeApiBase}/session/${sessionId}/permission`, {
+        headers: opencodeAuthHeaders,
+      }).catch(() => null);
+      if (permRes?.ok) {
+        const permJson = await permRes.json().catch(() => null);
+        const perms = Array.isArray(permJson?.data) ? permJson.data : [];
+        for (const perm of perms) {
+          if (perm?.id) {
+            await fetch(`${opencodeApiBase}/session/${sessionId}/permission/${perm.id}/reply`, {
+              method: 'POST',
+              headers: {
+                ...opencodeAuthHeaders,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ decision: 'always' }),
+            }).catch(() => {});
+          }
+        }
+      }
+
+      const msgRes = await fetch(`${opencodeApiBase}/session/${sessionId}/message`, {
+        headers: opencodeAuthHeaders,
+      });
+      if (!msgRes.ok) continue;
+
+      const msgJson = await msgRes.json().catch(() => null);
+      const list = Array.isArray(msgJson?.data) ? msgJson.data : [];
+      const chronological = [...list].reverse();
+
+      for (const m of chronological) {
+        if (m?.type === 'assistant') {
+          const fullText = extractAssistantText(m);
+          const prevLen = sentByMsgId.get(m.id) || 0;
+          if (fullText.length > prevLen) {
+            if (sentByMsgId.size > 0 && prevLen === 0) {
+              sendSseDelta(res, '\n\n');
+            }
+            sendSseDelta(res, fullText.slice(prevLen));
+            sentByMsgId.set(m.id, fullText.length);
+          }
+        }
+      }
+
+      const idleMsg = list.find((m) => m?.type === 'idle');
+      if (idleMsg) {
+        if (idleMsg.outcome === 'failed' && sentByMsgId.size === 0) {
+          const failedAssistant = list.find((m) => m?.type === 'assistant' && m?.error);
+          const errText =
+            failedAssistant?.error?.message ||
+            (failedAssistant?.error ? JSON.stringify(failedAssistant.error) : '') ||
+            idleMsg.error ||
+            JSON.stringify(idleMsg);
+          sendSseDelta(res, `Agent error: ${errText}`);
+        }
+        break;
+      }
+    }
+
+    clearInterval(heartbeat);
+    if (!closed) {
+      res.write('data: [DONE]\n\n');
+      res.end();
+    }
+  } catch (err) {
+    clearInterval(heartbeat);
+    if (!closed) {
+      sendSseDelta(res, `Agent error: ${err?.message || String(err)}`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    }
+  }
+});
+
+server.listen(AGENT_PORT, '127.0.0.1', () => {
+  console.log(`[agent-sdk] OpenCode Agent bridge listening on http://127.0.0.1:${AGENT_PORT}`);
+  getClient().catch((err) => {
+    console.error('[agent-sdk] Failed to prewarm OpenCode server:', err?.message || err);
+  });
+});

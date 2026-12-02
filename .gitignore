@@ -1,0 +1,8 @@
+/target/
+.env
+.env.*
+!.env.example
+agent-sdk/node_modules/
+*.log
+.DS_Store
+Thumbs.db
