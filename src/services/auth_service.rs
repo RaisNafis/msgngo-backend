@@ -891,3 +891,45 @@ pub async fn upsert_user_theme(
         "Database is not connected".into(),
     ))
 }
+
+pub async fn list_users(state: &AppState) -> Result<Vec<UserProfile>, AppError> {
+    if let Some(pool) = &state.db {
+        return sqlx::query_as::<_, UserProfile>(
+            r#"
+            SELECT guid, username, name, email, about, created_at, updated_at
+            FROM users
+            ORDER BY created_at ASC
+            "#,
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("Database error: {e}")));
+    }
+
+    if has_supabase(&state.config) {
+        let url = format!("{}/rest/v1/users", state.config.supabase_url);
+        let res = state
+            .http
+            .get(&url)
+            .header("apikey", &state.config.supabase_secret_key)
+            .query(&[
+                ("select", "guid,username,name,email,about,created_at,updated_at"),
+                ("order", "created_at.asc"),
+            ])
+            .send()
+            .await
+            .map_err(|e| AppError::Upstream(format!("Supabase request failed: {e}")))?;
+
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(map_supabase_error(status, &body));
+        }
+        return serde_json::from_str(&body)
+            .map_err(|e| AppError::Internal(format!("Invalid Supabase response: {e}")));
+    }
+
+    Err(AppError::ServiceUnavailable(
+        "Database is not connected".into(),
+    ))
+}

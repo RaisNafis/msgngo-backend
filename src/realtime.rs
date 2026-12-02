@@ -138,9 +138,14 @@ pub fn spawn_db_change_watcher(state: AppState) {
                             .unwrap_or(false);
                         if changed {
                             if let Some(msg) =
-                                serialize_event("profile_updated", ProfileUpdatedData { user })
+                                serialize_event("profile_updated", ProfileUpdatedData { user: user.clone() })
                             {
                                 state.realtime.send_to_user(uid, msg);
+                            }
+                            if let Some(peer_msg) =
+                                serialize_event("peer_updated", ProfileUpdatedData { user })
+                            {
+                                state.realtime.broadcast_all(peer_msg);
                             }
                         }
                         last_profiles.insert(uid, serialized);

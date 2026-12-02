@@ -17,17 +17,54 @@ pub struct WsAuthQuery {
     token: String,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+struct WsImageAttachment {
+    id: String,
+    name: String,
+    data_url: String,
+}
+
 #[derive(Deserialize)]
 struct WsInboundMessage {
     #[serde(rename = "type")]
     msg_type: String,
     to_guid: Option<Uuid>,
+    bot_guid: Option<Uuid>,
     client_msg_id: Option<String>,
+    is_typing: Option<bool>,
     text: Option<String>,
+    reply_sender: Option<String>,
+    reply_text: Option<String>,
+    caption: Option<String>,
+    images: Option<Vec<WsImageAttachment>>,
     time: Option<String>,
     date_iso: Option<String>,
     sender_name: Option<String>,
     sender_handle: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ChatMediaEvent {
+    from_guid: Uuid,
+    to_guid: Uuid,
+    client_msg_id: Option<String>,
+    caption: String,
+    images: Vec<WsImageAttachment>,
+    time: String,
+    date_iso: String,
+    sender_name: String,
+    sender_handle: String,
+}
+
+#[derive(Serialize)]
+struct BotReplyEvent {
+    peer_guid: Uuid,
+    bot_guid: Uuid,
+    text: String,
+    time: String,
+    date_iso: String,
+    peer_name: String,
+    peer_handle: String,
 }
 
 #[derive(Serialize)]
@@ -36,6 +73,8 @@ struct ChatMessageEvent {
     to_guid: Uuid,
     client_msg_id: Option<String>,
     text: String,
+    reply_sender: Option<String>,
+    reply_text: Option<String>,
     time: String,
     date_iso: String,
     sender_name: String,
@@ -51,6 +90,12 @@ struct MessageDeliveredEvent {
 #[derive(Serialize)]
 struct MessageReadEvent {
     from_guid: Uuid,
+}
+
+#[derive(Serialize)]
+struct TypingEvent {
+    from_guid: Uuid,
+    is_typing: bool,
 }
 
 async fn handle_ws_upgrade(
@@ -92,6 +137,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
                                 to_guid,
                                 client_msg_id: client_msg_id.clone(),
                                 text,
+                                reply_sender: inbound.reply_sender,
+                                reply_text: inbound.reply_text,
                                 time: inbound.time.unwrap_or_else(|| "now".into()),
                                 date_iso: inbound.date_iso.unwrap_or_default(),
                                 sender_name: inbound.sender_name.unwrap_or_else(|| "User".into()),
@@ -111,6 +158,63 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
                                 },
                             ) {
                                 state.realtime.send_to_user(user_id, ack);
+                            }
+                        }
+                    } else if inbound.msg_type == "chat_media" {
+                        if let (Some(to_guid), Some(images)) = (inbound.to_guid, inbound.images) {
+                            let client_msg_id = inbound.client_msg_id.clone();
+                            let evt = ChatMediaEvent {
+                                from_guid: user_id,
+                                to_guid,
+                                client_msg_id: client_msg_id.clone(),
+                                caption: inbound.caption.unwrap_or_default(),
+                                images,
+                                time: inbound.time.unwrap_or_else(|| "now".into()),
+                                date_iso: inbound.date_iso.unwrap_or_default(),
+                                sender_name: inbound.sender_name.unwrap_or_else(|| "User".into()),
+                                sender_handle: inbound.sender_handle.unwrap_or_default(),
+                            };
+                            if let Some(payload) = serialize_event("chat_media", evt) {
+                                state.realtime.send_to_user(to_guid, Arc::clone(&payload));
+                                if to_guid != user_id {
+                                    state.realtime.send_to_user(user_id, payload);
+                                }
+                            }
+                            if let Some(ack) = serialize_event(
+                                "message_delivered",
+                                MessageDeliveredEvent {
+                                    to_guid,
+                                    client_msg_id,
+                                },
+                            ) {
+                                state.realtime.send_to_user(user_id, ack);
+                            }
+                        }
+                    } else if inbound.msg_type == "bot_reply" {
+                        if let (Some(bot_guid), Some(text)) = (inbound.bot_guid, inbound.text) {
+                            let evt = BotReplyEvent {
+                                peer_guid: user_id,
+                                bot_guid,
+                                text,
+                                time: inbound.time.unwrap_or_else(|| "now".into()),
+                                date_iso: inbound.date_iso.unwrap_or_default(),
+                                peer_name: inbound.sender_name.unwrap_or_else(|| "User".into()),
+                                peer_handle: inbound.sender_handle.unwrap_or_default(),
+                            };
+                            if let Some(payload) = serialize_event("bot_reply", evt) {
+                                state.realtime.send_to_user(bot_guid, payload);
+                            }
+                        }
+                    } else if inbound.msg_type == "typing" {
+                        if let Some(to_guid) = inbound.to_guid {
+                            if let Some(evt) = serialize_event(
+                                "typing",
+                                TypingEvent {
+                                    from_guid: user_id,
+                                    is_typing: inbound.is_typing.unwrap_or(false),
+                                },
+                            ) {
+                                state.realtime.send_to_user(to_guid, evt);
                             }
                         }
                     } else if inbound.msg_type == "message_read" {
