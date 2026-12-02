@@ -1,5 +1,6 @@
 use crate::error::AppError;
 use crate::middleware::auth::AuthUser;
+use crate::realtime::{serialize_event, ProfileUpdatedData};
 use crate::services::auth_service::{
     create_account, login, AuthResponse, CreateAccountInput, LoginInput,
 };
@@ -23,6 +24,14 @@ async fn handle_create_account(
     Json(payload): Json<CreateAccountInput>,
 ) -> Result<(StatusCode, Json<AuthResponse>), AppError> {
     let res = create_account(&state, payload).await?;
+    if let Some(msg) = serialize_event(
+        "user_created",
+        ProfileUpdatedData {
+            user: res.user.clone(),
+        },
+    ) {
+        state.realtime.broadcast_all(msg);
+    }
     Ok((StatusCode::CREATED, Json(res)))
 }
 
