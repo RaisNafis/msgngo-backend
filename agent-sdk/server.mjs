@@ -250,11 +250,20 @@ function sendSseDelta(res, content) {
 }
 
 function extractAssistantText(msg) {
-  if (!msg || !Array.isArray(msg.content)) return '';
-  return msg.content
-    .filter((p) => p?.type === 'text' && typeof p.text === 'string')
-    .map((p) => p.text)
-    .join('');
+  if (!msg) return '';
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .filter((p) => p?.type === 'text' && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('');
+  }
+  if (Array.isArray(msg.parts)) {
+    return msg.parts
+      .filter((p) => p?.type === 'text' && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('');
+  }
+  return '';
 }
 
 const server = http.createServer(async (req, res) => {
@@ -338,17 +347,26 @@ const server = http.createServer(async (req, res) => {
     });
 
     const promptBody = buildPromptBody(messages);
-    const promptRes = await fetch(`${opencodeApiBase}/session/${sessionId}/prompt`, {
-      method: 'POST',
-      headers: {
-        ...opencodeAuthHeaders,
-        'Content-Type': 'application/json',
+    const parts = [{ type: 'text', text: promptBody.text }];
+    if (Array.isArray(promptBody.files)) {
+      for (const f of promptBody.files) {
+        parts.push(f);
+      }
+    }
+
+    const promptRes = await client.session.promptAsync({
+      path: { id: sessionId },
+      body: {
+        model: {
+          providerID: PROVIDER_ID,
+          modelID: MODEL_ID,
+        },
+        parts,
       },
-      body: JSON.stringify(promptBody),
-    });
-    if (!promptRes.ok) {
-      const errText = await promptRes.text().catch(() => '');
-      throw new Error(`OpenCode prompt failed (${promptRes.status}): ${errText}`);
+    }).catch(() => null);
+
+    if (promptRes?.error) {
+      throw new Error(`OpenCode prompt failed: ${JSON.stringify(promptRes.error)}`);
     }
 
     const sentByMsgId = new Map();
@@ -359,60 +377,62 @@ const server = http.createServer(async (req, res) => {
       await new Promise((r) => setTimeout(r, 250));
       if (closed) break;
 
-      // Auto-approve any pending tool permission requests for this session
-      const permRes = await fetch(`${opencodeApiBase}/session/${sessionId}/permission`, {
-        headers: opencodeAuthHeaders,
-      }).catch(() => null);
-      if (permRes?.ok) {
-        const permJson = await permRes.json().catch(() => null);
-        const perms = Array.isArray(permJson?.data) ? permJson.data : [];
-        for (const perm of perms) {
-          if (perm?.id) {
-            await fetch(`${opencodeApiBase}/session/${sessionId}/permission/${perm.id}/reply`, {
-              method: 'POST',
-              headers: {
-                ...opencodeAuthHeaders,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({ decision: 'always' }),
-            }).catch(() => {});
-          }
-        }
-      }
-
       const msgRes = await fetch(`${opencodeApiBase}/session/${sessionId}/message`, {
         headers: opencodeAuthHeaders,
       });
       if (!msgRes.ok) continue;
 
       const msgJson = await msgRes.json().catch(() => null);
-      const list = Array.isArray(msgJson?.data) ? msgJson.data : [];
-      const chronological = [...list].reverse();
+      const rawList = Array.isArray(msgJson)
+        ? msgJson
+        : Array.isArray(msgJson?.data)
+          ? msgJson.data
+          : [];
+      const chronological = rawList.length > 0 && rawList[0]?.type ? [...rawList].reverse() : rawList;
+
+      let assistantFinished = false;
+      let assistantError = '';
 
       for (const m of chronological) {
-        if (m?.type === 'assistant') {
+        const isV1Assistant = m?.type === 'assistant';
+        const isV2Assistant = m?.info?.role === 'assistant';
+        if (isV1Assistant || isV2Assistant) {
+          const id = m?.id || m?.info?.id || 'assistant';
           const fullText = extractAssistantText(m);
-          const prevLen = sentByMsgId.get(m.id) || 0;
+          const prevLen = sentByMsgId.get(id) || 0;
           if (fullText.length > prevLen) {
             if (sentByMsgId.size > 0 && prevLen === 0) {
               sendSseDelta(res, '\n\n');
             }
             sendSseDelta(res, fullText.slice(prevLen));
-            sentByMsgId.set(m.id, fullText.length);
+            sentByMsgId.set(id, fullText.length);
+          }
+          if (isV2Assistant && m?.info?.time?.completed) {
+            assistantFinished = true;
+            if (m?.info?.error) {
+              assistantError = m.info.error?.data?.message || m.info.error?.message || JSON.stringify(m.info.error);
+            }
           }
         }
       }
 
-      const idleMsg = list.find((m) => m?.type === 'idle');
+      const idleMsg = rawList.find((m) => m?.type === 'idle');
       if (idleMsg) {
         if (idleMsg.outcome === 'failed' && sentByMsgId.size === 0) {
-          const failedAssistant = list.find((m) => m?.type === 'assistant' && m?.error);
+          const failedAssistant = rawList.find((m) => m?.type === 'assistant' && m?.error);
           const errText =
             failedAssistant?.error?.message ||
             (failedAssistant?.error ? JSON.stringify(failedAssistant.error) : '') ||
             idleMsg.error ||
             JSON.stringify(idleMsg);
           sendSseDelta(res, `Agent error: ${errText}`);
+        }
+        break;
+      }
+
+      if (assistantFinished) {
+        if (assistantError && sentByMsgId.size === 0) {
+          sendSseDelta(res, `Agent error: ${assistantError}`);
         }
         break;
       }
