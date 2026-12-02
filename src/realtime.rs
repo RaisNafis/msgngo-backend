@@ -84,6 +84,19 @@ impl RealtimeHub {
             .unwrap_or_default()
     }
 
+    pub fn peek_pending(&self, user_id: Uuid) -> Vec<Arc<String>> {
+        self.pending_deliveries
+            .get(&user_id)
+            .map(|list| list.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn is_user_connected(&self, user_id: Uuid) -> bool {
+        self.connections
+            .get(&user_id)
+            .is_some_and(|list| !list.is_empty())
+    }
+
     pub fn broadcast_all(&self, payload: Arc<String>) {
         for entry in self.connections.iter() {
             for conn in entry.value().iter() {
