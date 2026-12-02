@@ -82,6 +82,12 @@ struct ChatMessageEvent {
 }
 
 #[derive(Serialize)]
+struct MessageSentEvent {
+    to_guid: Uuid,
+    client_msg_id: Option<String>,
+}
+
+#[derive(Serialize)]
 struct MessageDeliveredEvent {
     to_guid: Uuid,
     client_msg_id: Option<String>,
@@ -125,6 +131,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
         }
     });
 
+    for pending_payload in state.realtime.drain_pending(user_id) {
+        state.realtime.send_to_user(user_id, pending_payload);
+    }
+
     while let Some(Ok(frame)) = receiver.next().await {
         match frame {
             Message::Text(raw) => {
@@ -145,14 +155,14 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
                                 sender_handle: inbound.sender_handle.unwrap_or_default(),
                             };
                             if let Some(payload) = serialize_event("chat_message", evt) {
-                                state.realtime.send_to_user(to_guid, Arc::clone(&payload));
+                                state.realtime.deliver_or_queue(to_guid, Arc::clone(&payload));
                                 if to_guid != user_id {
                                     state.realtime.send_to_user(user_id, payload);
                                 }
                             }
                             if let Some(ack) = serialize_event(
-                                "message_delivered",
-                                MessageDeliveredEvent {
+                                "message_sent",
+                                MessageSentEvent {
                                     to_guid,
                                     client_msg_id,
                                 },
@@ -175,14 +185,14 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
                                 sender_handle: inbound.sender_handle.unwrap_or_default(),
                             };
                             if let Some(payload) = serialize_event("chat_media", evt) {
-                                state.realtime.send_to_user(to_guid, Arc::clone(&payload));
+                                state.realtime.deliver_or_queue(to_guid, Arc::clone(&payload));
                                 if to_guid != user_id {
                                     state.realtime.send_to_user(user_id, payload);
                                 }
                             }
                             if let Some(ack) = serialize_event(
-                                "message_delivered",
-                                MessageDeliveredEvent {
+                                "message_sent",
+                                MessageSentEvent {
                                     to_guid,
                                     client_msg_id,
                                 },
@@ -217,13 +227,25 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
                                 state.realtime.send_to_user(to_guid, evt);
                             }
                         }
+                    } else if inbound.msg_type == "message_delivered_ack" {
+                        if let Some(to_guid) = inbound.to_guid {
+                            if let Some(evt) = serialize_event(
+                                "message_delivered",
+                                MessageDeliveredEvent {
+                                    to_guid: user_id,
+                                    client_msg_id: inbound.client_msg_id,
+                                },
+                            ) {
+                                state.realtime.deliver_or_queue(to_guid, evt);
+                            }
+                        }
                     } else if inbound.msg_type == "message_read" {
                         if let Some(to_guid) = inbound.to_guid {
                             if let Some(evt) = serialize_event(
                                 "message_read",
                                 MessageReadEvent { from_guid: user_id },
                             ) {
-                                state.realtime.send_to_user(to_guid, evt);
+                                state.realtime.deliver_or_queue(to_guid, evt);
                             }
                         }
                     } else if inbound.msg_type == "ping" {

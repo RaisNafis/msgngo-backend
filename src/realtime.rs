@@ -18,6 +18,7 @@ struct ConnectionEntry {
 /// and Arc<String> zero-copy fan-out for high concurrency.
 pub struct RealtimeHub {
     connections: DashMap<Uuid, Vec<ConnectionEntry>>,
+    pending_deliveries: DashMap<Uuid, Vec<Arc<String>>>,
     next_conn_id: AtomicU64,
 }
 
@@ -25,6 +26,7 @@ impl Default for RealtimeHub {
     fn default() -> Self {
         Self {
             connections: DashMap::new(),
+            pending_deliveries: DashMap::new(),
             next_conn_id: AtomicU64::new(1),
         }
     }
@@ -51,12 +53,35 @@ impl RealtimeHub {
         }
     }
 
-    pub fn send_to_user(&self, user_id: Uuid, payload: Arc<String>) {
+    pub fn send_to_user(&self, user_id: Uuid, payload: Arc<String>) -> bool {
+        let mut sent = false;
         if let Some(list) = self.connections.get(&user_id) {
             for entry in list.iter() {
-                let _ = entry.tx.try_send(Arc::clone(&payload));
+                if entry.tx.try_send(Arc::clone(&payload)).is_ok() {
+                    sent = true;
+                }
             }
         }
+        sent
+    }
+
+    pub fn deliver_or_queue(&self, user_id: Uuid, payload: Arc<String>) -> bool {
+        if self.send_to_user(user_id, Arc::clone(&payload)) {
+            return true;
+        }
+        let mut queue = self.pending_deliveries.entry(user_id).or_default();
+        if queue.len() >= 500 {
+            queue.remove(0);
+        }
+        queue.push(payload);
+        false
+    }
+
+    pub fn drain_pending(&self, user_id: Uuid) -> Vec<Arc<String>> {
+        self.pending_deliveries
+            .remove(&user_id)
+            .map(|(_, list)| list)
+            .unwrap_or_default()
     }
 
     pub fn broadcast_all(&self, payload: Arc<String>) {
