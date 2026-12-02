@@ -99,6 +99,13 @@ struct MessageReadEvent {
 }
 
 #[derive(Serialize)]
+struct MessageDeletedEvent {
+    from_guid: Uuid,
+    to_guid: Uuid,
+    client_msg_id: Option<String>,
+}
+
+#[derive(Serialize)]
 struct TypingEvent {
     from_guid: Uuid,
     is_typing: bool,
@@ -246,6 +253,22 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
                                 MessageReadEvent { from_guid: user_id },
                             ) {
                                 state.realtime.deliver_or_queue(to_guid, evt);
+                            }
+                        }
+                    } else if inbound.msg_type == "message_deleted" {
+                        if let Some(to_guid) = inbound.to_guid {
+                            if let Some(evt) = serialize_event(
+                                "message_deleted",
+                                MessageDeletedEvent {
+                                    from_guid: user_id,
+                                    to_guid,
+                                    client_msg_id: inbound.client_msg_id,
+                                },
+                            ) {
+                                state.realtime.deliver_or_queue(to_guid, Arc::clone(&evt));
+                                if to_guid != user_id {
+                                    state.realtime.send_to_user(user_id, evt);
+                                }
                             }
                         }
                     } else if inbound.msg_type == "ping" {
