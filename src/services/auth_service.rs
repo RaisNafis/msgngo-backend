@@ -18,6 +18,8 @@ pub struct UserProfile {
     pub name: String,
     pub email: String,
     pub about: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -57,6 +59,8 @@ struct UserAuthRow {
     pub password: String,
     pub email: String,
     pub about: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -84,6 +88,7 @@ pub struct UpdateMeInput {
     pub username: Option<String>,
     pub email: Option<String>,
     pub about: Option<String>,
+    pub avatar: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -312,6 +317,7 @@ pub async fn login(state: &AppState, input: LoginInput) -> Result<AuthResponse, 
                     password: bot_row.password,
                     email: bot_row.email,
                     about: format!("Bot ({})", bot_row.bot_type),
+                    avatar: None,
                     created_at: bot_row.created_at,
                     updated_at: bot_row.updated_at,
                 }
@@ -326,7 +332,7 @@ pub async fn login(state: &AppState, input: LoginInput) -> Result<AuthResponse, 
             .header("apikey", &state.config.supabase_secret_key)
             .query(&[
                 ("or", filter.as_str()),
-                ("select", "guid,username,name,password,email,about,created_at,updated_at"),
+                ("select", "*"),
                 ("limit", "1"),
             ])
             .send()
@@ -374,6 +380,7 @@ pub async fn login(state: &AppState, input: LoginInput) -> Result<AuthResponse, 
                     password: b.password,
                     email: b.email,
                     about: format!("Bot ({})", b.bot_type),
+                    avatar: None,
                     created_at: b.created_at,
                     updated_at: b.updated_at,
                 }
@@ -396,6 +403,7 @@ pub async fn login(state: &AppState, input: LoginInput) -> Result<AuthResponse, 
         name: row.name,
         email: row.email,
         about: row.about,
+        avatar: row.avatar,
         created_at: row.created_at,
         updated_at: row.updated_at,
     };
@@ -439,6 +447,7 @@ pub async fn get_me(state: &AppState, guid: Uuid) -> Result<UserProfile, AppErro
                 name: bot.name,
                 email: bot.email,
                 about: format!("Bot ({})", bot.bot_type),
+                avatar: None,
                 created_at: bot.created_at,
                 updated_at: bot.updated_at,
             });
@@ -455,7 +464,7 @@ pub async fn get_me(state: &AppState, guid: Uuid) -> Result<UserProfile, AppErro
             .header("apikey", &state.config.supabase_secret_key)
             .query(&[
                 ("guid", guid_eq.as_str()),
-                ("select", "guid,username,name,email,about,created_at,updated_at"),
+                ("select", "*"),
                 ("limit", "1"),
             ])
             .send()
@@ -501,6 +510,7 @@ pub async fn get_me(state: &AppState, guid: Uuid) -> Result<UserProfile, AppErro
                 name: bot.name,
                 email: bot.email,
                 about: format!("Bot ({})", bot.bot_type),
+                avatar: None,
                 created_at: bot.created_at,
                 updated_at: bot.updated_at,
             });
@@ -666,23 +676,38 @@ pub async fn update_me(
         if let Some(v) = next_about {
             patch.insert("about".into(), json!(v));
         }
+        if let Some(v) = input.avatar.as_ref() {
+            patch.insert("avatar".into(), json!(v));
+        }
         patch.insert("updated_at".into(), json!(Utc::now().to_rfc3339()));
 
         let url = format!("{}/rest/v1/users", state.config.supabase_url);
         let guid_eq = format!("eq.{guid}");
-        let res = state
+        let mut res = state
             .http
             .patch(&url)
             .header("apikey", &state.config.supabase_secret_key)
             .header("Prefer", "return=representation")
-            .query(&[
-                ("guid", guid_eq.as_str()),
-                ("select", "guid,username,name,email,about,created_at,updated_at"),
-            ])
-            .json(&serde_json::Value::Object(patch))
+            .query(&[("guid", guid_eq.as_str()), ("select", "*")])
+            .json(&serde_json::Value::Object(patch.clone()))
             .send()
             .await
             .map_err(|e| AppError::Upstream(format!("Supabase request failed: {e}")))?;
+
+        if res.status().as_u16() == 400 && patch.contains_key("avatar") {
+            tracing::warn!("Supabase users.avatar column missing; retrying profile update without avatar");
+            patch.remove("avatar");
+            res = state
+                .http
+                .patch(&url)
+                .header("apikey", &state.config.supabase_secret_key)
+                .header("Prefer", "return=representation")
+                .query(&[("guid", guid_eq.as_str()), ("select", "*")])
+                .json(&serde_json::Value::Object(patch))
+                .send()
+                .await
+                .map_err(|e| AppError::Upstream(format!("Supabase request failed: {e}")))?;
+        }
 
         let status = res.status();
         let body = res.text().await.unwrap_or_default();
@@ -723,7 +748,7 @@ pub async fn list_users(state: &AppState) -> Result<Vec<UserProfile>, AppError> 
             .get(&url)
             .header("apikey", &state.config.supabase_secret_key)
             .query(&[
-                ("select", "guid,username,name,email,about,created_at,updated_at"),
+                ("select", "*"),
                 ("order", "created_at.asc"),
             ])
             .send()

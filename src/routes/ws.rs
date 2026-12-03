@@ -111,6 +111,17 @@ struct TypingEvent {
     is_typing: bool,
 }
 
+#[derive(Serialize)]
+struct PresenceSnapshotEvent {
+    online_guids: Vec<Uuid>,
+}
+
+#[derive(Serialize)]
+struct UserPresenceEvent {
+    user_guid: Uuid,
+    online: bool,
+}
+
 async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     Query(query): Query<WsAuthQuery>,
@@ -140,6 +151,24 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
 
     for pending_payload in state.realtime.drain_pending(user_id) {
         state.realtime.send_to_user(user_id, pending_payload);
+    }
+
+    if let Some(snapshot) = serialize_event(
+        "presence_snapshot",
+        PresenceSnapshotEvent {
+            online_guids: state.realtime.connected_user_ids(),
+        },
+    ) {
+        state.realtime.send_to_user(user_id, snapshot);
+    }
+    if let Some(online_evt) = serialize_event(
+        "user_presence",
+        UserPresenceEvent {
+            user_guid: user_id,
+            online: true,
+        },
+    ) {
+        state.realtime.broadcast_all(online_evt);
     }
 
     while let Some(Ok(frame)) = receiver.next().await {
@@ -285,6 +314,17 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: Uuid) {
 
     write_task.abort();
     state.realtime.unregister(user_id, conn_id);
+    if !state.realtime.is_user_connected(user_id) {
+        if let Some(offline_evt) = serialize_event(
+            "user_presence",
+            UserPresenceEvent {
+                user_guid: user_id,
+                online: false,
+            },
+        ) {
+            state.realtime.broadcast_all(offline_evt);
+        }
+    }
 }
 
 pub fn router() -> Router<AppState> {
